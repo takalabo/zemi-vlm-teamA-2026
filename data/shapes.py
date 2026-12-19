@@ -1,6 +1,6 @@
 """合成図形データ：画像・キャプション・編集指示のペアをプログラムで無限に作る。
 
-属性は 色4 × 形3 × 位置2 = 24 通り。正解が分かっているので、評価を自動採点できる。
+共通データは generate_v1() と detect(img, version="v1") を使用。従来版の属性は 色4 × 形3 × 位置2 = 24 通り。正解が分かっているので、評価を自動採点できる。
 """
 import random
 from dataclasses import dataclass, replace
@@ -69,8 +69,24 @@ def parse_caption(text: str):
     return pick(COLORS), pick(SHAPES), pick(POSITIONS)
 
 
-def detect(img: np.ndarray):
-    """画素から (色, 形, 位置) をルールで推定する（T2I/I2I の自動採点用）。図形がなければ None。"""
+def generate_v1(rng, count, *, edit=True, name="sample"):
+    """Generate one non-held-out v1 record and its PIL images, indexed by path."""
+    from .shapes_v1 import create
+
+    if count not in (1, 2, 3):
+        raise ValueError("count must be 1, 2 or 3")
+    return create(rng, name, count, edit, None, set())
+
+
+def detect(img: np.ndarray, *, version="baseline"):
+    """v1 は正解画像の (色, 形, 位置) の Counter を返す。
+
+    従来版は画素から (色, 形, 位置) をルールで推定する（T2I/I2I の自動採点用）。図形がなければ None。"""
+    if version == "v1":
+        from .shapes_v1 import detect as detect_v1
+        return detect_v1(img)
+    if version != "baseline":
+        raise ValueError(version)
     arr = img.astype(np.int32)
     mask = np.abs(arr - np.array(BG)).sum(-1) > 90
     if mask.sum() < 30:
