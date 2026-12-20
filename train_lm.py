@@ -4,6 +4,7 @@
 出力) checkpoints/lm.pt, checkpoints/lm_step0.pt（学習前：評価の before/after 比較用）, checkpoints/lm_log.json
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -82,6 +83,18 @@ def evaluate(model, tok, val_batches):
     return {f"val_{k}_loss": s / max(n, 1) for k, (s, n) in tot.items()}
 
 
+def validation(model, tok, batches, tasks=None):
+    values = evaluate(model, tok, batches)
+    if tasks:
+        for task, batch in zip(tasks, batches):
+            part = evaluate(model, tok, [batch])
+            key = "val_image_loss" if task in ("t2i", "i2i") else "val_text_loss"
+            values[task] = part[key]
+    if not all(math.isfinite(x) for x in values.values()):
+        raise ValueError("Non-finite validation loss")
+    return values
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=None)
@@ -89,11 +102,32 @@ def main():
     ap.add_argument("--n_tinystories", type=int, default=None)
     ap.add_argument("--vq", default="checkpoints/vq.pt")
     ap.add_argument("--out", default="checkpoints/lm.pt")
+    ap.add_argument("--dataset", help="Optional dataset_v1.zip (requires dataset_reader_v1)")
+    ap.add_argument("--cache", default="outputs/vq_cache")
+    ap.add_argument("--seed", type=int)
+    ap.add_argument("--lr", type=float)
+    ap.add_argument("--warmup_steps", type=int)
+    ap.add_argument("--mix", type=float, nargs=4, metavar=("T2T", "I2T", "T2I", "I2I"))
     args = ap.parse_args()
 
     cfg = TrainConfig()
     for k in ("steps", "batch_size", "n_tinystories"):
-        if getattr(args, k): setattr(cfg, k, getattr(args, k))
+        if getattr(args, k) is not None:
+            if getattr(args, k) <= 0:
+                ap.error(f"Use positive {k}")
+            setattr(cfg, k, getattr(args, k))
+    if args.seed is not None:
+        cfg.seed = args.seed
+    if args.lr is not None:
+        cfg.lr = args.lr
+    if args.warmup_steps is not None:
+        cfg.warmup_steps = args.warmup_steps
+    if not math.isfinite(cfg.lr) or cfg.lr <= 0 or cfg.warmup_steps <= 0 or cfg.steps <= 0:
+        ap.error("Use positive lr, steps and warmup_steps")
+    if args.mix:
+        if not all(math.isfinite(x) and x > 0 for x in args.mix):
+            ap.error("Provide four positive weights")
+        cfg.task_mix = dict(zip(("t2t", "i2t", "t2i", "i2i"), args.mix))
     seed_all(cfg.seed)
     dev = device()
 
@@ -102,10 +136,24 @@ def main():
     model.to(dev).train()
     print(f"Unified Transformer params: {model.num_params() / 1e6:.2f}M  vocab={tok.vocab_size}  device={dev}")
 
-    train_st, val_st = split(load_stories(cfg.n_tinystories), seed=cfg.seed)
-    tr = Batcher(tok, vq, train_st, cfg, dev, seed=cfg.seed)
-    va = Batcher(tok, vq, val_st, cfg, dev, seed=cfg.seed + 1)
-    val_batches = [va.batch(va.sample_tasks(cfg.batch_size)) for _ in range(4)]
+    tasks = None
+    if args.dataset:
+        from dataset_reader_v1 import TeamData
+        from team_batches import TASKS, TeamBatcher, digest, prepare
+        train_ds = TeamData(args.dataset, seed=cfg.seed)
+        val_ds = TeamData(args.dataset, seed=20261217)
+        vq_hash = digest(args.vq)
+        data = prepare(train_ds, vq, dev, args.cache, vq_hash)
+        tr = TeamBatcher(train_ds, data, "train", tok, cfg, dev, cfg.seed)
+        va = TeamBatcher(val_ds, data, "validation", tok, cfg, dev, 20261217)
+        tasks = TASKS
+        val_batches = [va.batch([task] * 64) for task in tasks]
+        val_ds.close()
+    else:
+        train_st, val_st = split(load_stories(cfg.n_tinystories), seed=cfg.seed)
+        tr = Batcher(tok, vq, train_st, cfg, dev, seed=cfg.seed)
+        va = Batcher(tok, vq, val_st, cfg, dev, seed=cfg.seed + 1)
+        val_batches = [va.batch(va.sample_tasks(cfg.batch_size)) for _ in range(4)]
 
     decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
     no_decay = [p for n, p in model.named_parameters() if p.dim() < 2]
@@ -119,7 +167,17 @@ def main():
     step0 = os.path.join(os.path.dirname(args.out), "lm_step0.pt")
     torch.save({"model": model.state_dict(), "cfg": model.cfg}, step0)
 
-    log = [{"step": 0, **evaluate(model, tok, val_batches)}]
+    if tasks:
+        checksum = hashlib.sha256()
+        for batch in val_batches:
+            for tensor in batch:
+                checksum.update(tensor.cpu().numpy().tobytes())
+        config = dict(train=vars(cfg), validation_sha256=checksum.hexdigest(),
+                      vq_sha256=vq_hash, dataset_sha256=digest(args.dataset),
+                      device=dev, torch=torch.__version__)
+        with open(os.path.splitext(args.out)[0] + "_config.json", "w") as f:
+            json.dump(config, f, indent=2)
+    log = [{"step": 0, **validation(model, tok, val_batches, tasks)}]
     print(log[-1])
     t0 = time.time()
     for step in range(1, cfg.steps + 1):
@@ -128,6 +186,8 @@ def main():
         ids, labels = tr.batch(tr.sample_tasks(cfg.batch_size))
         with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
             _, loss = model(ids, labels)
+        if not torch.isfinite(loss):
+            raise ValueError(f"Non-finite loss at {step}")
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -135,11 +195,13 @@ def main():
         scaler.step(opt)
         scaler.update()
         if step % cfg.eval_every == 0 or step == cfg.steps:
-            log.append({"step": step, "train_loss": loss.item(), **evaluate(model, tok, val_batches)})
+            log.append({"step": step, "train_loss": loss.item(), **validation(model, tok, val_batches, tasks)})
             print({k: round(v, 4) if isinstance(v, float) else v for k, v in log[-1].items()}, f"{time.time()-t0:.0f}s")
             torch.save({"model": model.state_dict(), "cfg": model.cfg}, args.out)
             with open(os.path.splitext(args.out)[0] + "_log.json", "w") as f:
                 json.dump(log, f, indent=1)
+    if tasks:
+        train_ds.close()
     print("saved", args.out)
 
 
