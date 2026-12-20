@@ -38,6 +38,7 @@ class VectorQuantizerEMA(nn.Module):
         return self.embed[idx]
 
     def forward(self, z):
+        z = z.float()  # 混合精度（AMP）でも距離計算と EMA 更新は float32 で行う
         B, D, H, W = z.shape
         flat = z.permute(0, 2, 3, 1).reshape(-1, D)
         if self.training and not bool(self.initted):

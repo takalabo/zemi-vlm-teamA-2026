@@ -16,6 +16,13 @@ class VQConfig:
     lr: float = 2e-4
     batch_size: int = 128
     steps: int = 3000
+    # ---- VQ-GAN（学習のときだけ使う設定。推論の構造は変わらない）----
+    use_gan: bool = True          # False にすると従来の VQ-VAE（MSE のみ）で学習
+    rec_l1_weight: float = 1.0    # 再構成の L1 損失の重み
+    perceptual_weight: float = 1.0  # VGG16 の知覚損失の重み
+    disc_weight: float = 0.8      # GAN 損失の重み（adaptive weight に掛ける）
+    disc_start: int = 1000        # このステップから判定役を使い始める（最初は再構成だけで安定させる）
+    disc_lr: float = 2e-4
 
     @property
     def tokens_per_image(self) -> int:
