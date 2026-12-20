@@ -149,7 +149,13 @@ def arguments():
     ap.add_argument("--seeds", type=int, nargs="+", default=[42])
     ap.add_argument("--save_samples", action="store_true")
     ap.add_argument("--out", default="outputs/eval_t2i")
+    ap.add_argument("--dataset", help="Shared dataset_v1.zip. Enables multi-object evaluation.")
+    ap.add_argument("--split", choices=["validation", "test"], default="validation")
+    ap.add_argument("--batch_size", type=int, default=64)
+    ap.add_argument("--limit", type=int, help="First N scenes for a smoke test")
     args = ap.parse_args()
+    if args.batch_size < 1 or (args.limit is not None and args.limit < 1):
+        ap.error("Use a positive batch size and limit")
     if args.n_per_cell < 1 or len(set(args.seeds)) != len(args.seeds):
         ap.error("Specify positive n_per_cell and distinct seeds.")
     if any(s < 0 or s >= 2**32 for s in args.seeds):
@@ -159,6 +165,10 @@ def arguments():
 
 def main():
     args = arguments()
+    if args.dataset:
+        from eval.t2i_v1 import run
+        deterministic_inference()
+        return run(args)
     caps = prompts(args.caption, args.n_captions)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
