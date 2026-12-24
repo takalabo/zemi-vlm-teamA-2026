@@ -1,5 +1,6 @@
-"""Ticket 14: paired CFG × temperature sweep for single-shape captions.
+"""Ticket 14: paired CFG × temperature sweep for legacy and v1 captions.
 
+python -m eval.eval_t2i --dataset dataset_v1.zip --split test --save_samples
 python -m eval.eval_t2i
 python -m eval.eval_t2i --n_captions 24 --seeds 42 123 2026 --save_samples
 """
@@ -146,19 +147,28 @@ def arguments():
     ap.add_argument("--caption", default="a red circle on the left")
     ap.add_argument("--n_per_cell", type=int, default=8, help="Images per caption per seed")
     ap.add_argument("--n_captions", type=int, default=6)
-    ap.add_argument("--seeds", type=int, nargs="+", default=[42])
+    ap.add_argument("--seeds", type=int, nargs="+", help="Default 42, or the dataset seed for fixed test prompts")
     ap.add_argument("--save_samples", action="store_true")
     ap.add_argument("--out", default="outputs/eval_t2i")
     ap.add_argument("--dataset", help="Shared dataset_v1.zip. Enables multi-object evaluation.")
     ap.add_argument("--split", choices=["validation", "test"], default="validation")
-    ap.add_argument("--batch_size", type=int, default=64)
+    ap.add_argument("--batch_size", type=int, default=64,
+                    help="Validation batch size. Fixed test always draws one image at a time.")
     ap.add_argument("--limit", type=int, help="First N scenes for a smoke test")
+    ap.add_argument("--test_caption", choices=["standard", "unseen"],
+                    help="Use the standard (default) or rephrased fixed test prompts")
     args = ap.parse_args()
+    if args.split == "test" and not args.dataset:
+        ap.error("--split test requires --dataset")
+    if args.test_caption and args.split != "test":
+        ap.error("--test_caption requires --split test")
+    if args.split != "test" and args.seeds is None:
+        args.seeds = [42]
     if args.batch_size < 1 or (args.limit is not None and args.limit < 1):
         ap.error("Use a positive batch size and limit")
-    if args.n_per_cell < 1 or len(set(args.seeds)) != len(args.seeds):
+    if args.n_per_cell < 1 or (args.seeds and len(set(args.seeds)) != len(args.seeds)):
         ap.error("Specify positive n_per_cell and distinct seeds.")
-    if any(s < 0 or s >= 2**32 for s in args.seeds):
+    if any(s < 0 or s >= 2**32 for s in (args.seeds or [])):
         ap.error("Each seed must be between 0 and 2**32 - 1.")
     return args
 

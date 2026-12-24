@@ -23,6 +23,10 @@ def collect(paths):
     if len(set(ids)) != len(ids):
         raise ValueError("Duplicate scene IDs")
     for cfg in inputs:
+        if cfg.get("rng", "by_length_and_batch") != first.get("rng", "by_length_and_batch"):
+            raise ValueError("Mismatched random streams")
+        if cfg.get("caption_set", cfg["split"]) != first.get("caption_set", first["split"]):
+            raise ValueError("Mismatched caption sets")
         if any(cfg[k] != first[k] for k in ("split", "seeds", "batch_size", "prompts")):
             raise ValueError("Mismatched inputs or random streams")
         if any(cfg["hashes"][k] != first["hashes"][k] for k in ("vq", "dataset")):

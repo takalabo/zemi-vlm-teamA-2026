@@ -1,15 +1,20 @@
 """Fast tests for paired multi-object generation. No weights or GPU required."""
+from contextlib import redirect_stderr
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 
+from data import sequences as S
 from data.tokenizer import UnifiedTokenizer
-from eval.t2i_v1 import batches, draw, score, summarize, write_csv, CFG, TEMPS
+from eval.eval_t2i import arguments
+from eval.t2i_v1 import (CFG, TEMPS, batches, draw, draw_fixed, fixed_inputs,
+                         score, summarize, write_csv)
 from eval.t2i_v1_summary import collect, summarize as aggregate
 
 
@@ -48,6 +53,63 @@ class TestV1(unittest.TestCase):
         self.assertFalse(np.array_equal(a, c))
         self.assertFalse(np.array_equal(a[0], a[3]))
 
+    def test_fixed_dataset(self):
+        prompts = [dict(id=i, standard=text, unseen="Place " + text, seed=20261216)
+                   for i, text in (("b", "a triangle"), ("a", "a black circle at the top"))]
+        ds = Mock()
+        ds.fixed.return_value = prompts
+        ds.get.side_effect = lambda i: dict(id=i, captions=["other"])
+        rows, seeds = fixed_inputs(ds, "standard", None)
+        ds.fixed.assert_called_with("t2i")
+        self.assertEqual(seeds, [20261216])
+        self.assertEqual([r["id"] for r in rows], ["b", "a"])
+        self.assertEqual([r["captions"] for r in rows], [[p["standard"]] for p in prompts])
+        rows, _ = fixed_inputs(ds, "unseen", seeds)
+        self.assertEqual([r["captions"] for r in rows], [[p["unseen"]] for p in prompts])
+        for wrong in ([42], [20261216, 42]):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "requires seed"):
+                fixed_inputs(ds, "standard", wrong)
+        for bad in ([], [prompts[0]] * 2, [prompts[0], dict(prompts[1], seed=1)]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ds.fixed.return_value = bad
+                fixed_inputs(ds, "standard", None)
+
+    def test_fixed_resets_for_every_scene_and_condition(self):
+        tok = UnifiedTokenizer(512)
+        caps = ["a black circle at the top", "a triangle", "a black circle at the top"]
+        rows = [dict(captions=[c]) for c in caps]
+        vq, model = object(), object()
+        events = []
+        def generate(*args, **kwargs):
+            events.append((args, kwargs))
+            return [len(events)]
+        with patch("eval.t2i_v1.seed_all", side_effect=events.append), \
+             patch("eval.t2i_v1.gen_images", side_effect=generate):
+            for t, c in ((0.5, 3.0), (1.2, 7.5)):
+                events.clear()
+                images = draw_fixed(rows, (vq, model, tok, "cpu"), 20261216, t, c)
+                self.assertEqual(images, [2, 4, 6])
+                for i, cap in enumerate(caps):
+                    self.assertEqual(events[2*i], 20261216)
+                    args, kwargs = events[2*i+1]
+                    self.assertEqual(args, (model, tok, vq, S.t2i_prompt(tok, cap), 1, "cpu"))
+                    self.assertEqual(kwargs, dict(temperature=t, cfg_scale=c,
+                                                  uncond_ids=S.t2i_prompt(tok, None)))
+
+    def test_cli_split_guards(self):
+        cases = (["--split", "test"], ["--test_caption", "standard"],
+                 ["--dataset", "d", "--test_caption", "unseen"], ["--seeds", "42", "42"])
+        for flags in cases:
+            with self.subTest(flags=flags), patch("sys.argv", ["run", *flags]), \
+                 redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                arguments()
+        with patch("sys.argv", ["run"]):
+            self.assertEqual(arguments().seeds, [42])
+        with patch("sys.argv", ["run", "--dataset", "d", "--split", "test"]):
+            self.assertIsNone(arguments().seeds)
+        with patch("sys.argv", ["run", "--dataset", "d", "--split", "test", "--test_caption", "unseen"]):
+            self.assertEqual(arguments().test_caption, "unseen")
+
     def test_pairing_and_aggregation(self):
         with tempfile.TemporaryDirectory() as tmp:
             folders = [Path(tmp) / s for s in ("one", "two")]
@@ -69,6 +131,10 @@ class TestV1(unittest.TestCase):
             self.assertEqual(result[0]["wrong_attributes"], 0.5)
             with self.assertRaises(ValueError):
                 collect([folders[0]] * 2)
+            for key, value in (("rng", "per_prompt"), ("caption_set", "unseen")):
+                (folders[1] / "inputs.json").write_text(json.dumps(dict(meta, **{key: value})))
+                with self.assertRaises(ValueError):
+                    collect(folders)
             meta["seeds"] = [9]
             (folders[1] / "inputs.json").write_text(json.dumps(meta))
             with self.assertRaises(ValueError):
