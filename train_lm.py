@@ -14,7 +14,7 @@ import time
 import torch
 
 from common import build_lm, device, encode_images, load_vq, seed_all
-from configs.config import TrainConfig
+from configs.config import LMConfig, TrainConfig
 from data import sequences as S
 from data.shapes import caption, random_edit, random_spec, render
 from data.text import load_stories, random_window, split
@@ -108,7 +108,20 @@ def main():
     ap.add_argument("--lr", type=float)
     ap.add_argument("--warmup_steps", type=int)
     ap.add_argument("--mix", type=float, nargs=4, metavar=("T2T", "I2T", "T2I", "I2I"))
+    ap.add_argument("--blocks", type=int, help="Transformer block count")
+    ap.add_argument("--hidden_dim", type=int, help="Residual width (keeps FFN width fixed)")
+    ap.add_argument("--inter_dim", type=int, help="Feed-forward intermediate width")
     args = ap.parse_args()
+    lm_cfg = LMConfig()
+    for arg, field in (("blocks", "lm_n_blocks"), ("hidden_dim", "lm_hidden_dim"),
+                       ("inter_dim", "lm_inter_dim")):
+        value = getattr(args, arg)
+        if value is not None:
+            if value < 1:
+                ap.error(f"--{arg} must be positive")
+            setattr(lm_cfg, field, value)
+    if lm_cfg.lm_hidden_dim % (2 * lm_cfg.lm_n_heads):
+        ap.error("Use an even head dimension for rotary embeddings")
 
     cfg = TrainConfig()
     for k in ("steps", "batch_size", "n_tinystories"):
@@ -132,7 +145,7 @@ def main():
     dev = device()
 
     vq, vq_cfg = load_vq(args.vq, dev)
-    model, tok = build_lm(vq_cfg)
+    model, tok = build_lm(vq_cfg, lm_cfg)
     model.to(dev).train()
     print(f"Unified Transformer params: {model.num_params() / 1e6:.2f}M  vocab={tok.vocab_size}  device={dev}")
 
@@ -172,13 +185,17 @@ def main():
         for batch in val_batches:
             for tensor in batch:
                 checksum.update(tensor.cpu().numpy().tobytes())
-        config = dict(train=vars(cfg), validation_sha256=checksum.hexdigest(),
+        config = dict(train=vars(cfg), model=vars(lm_cfg), parameters=model.num_params(),
+                      validation_sha256=checksum.hexdigest(),
                       vq_sha256=vq_hash, dataset_sha256=digest(args.dataset),
                       device=dev, torch=torch.__version__)
         with open(os.path.splitext(args.out)[0] + "_config.json", "w") as f:
             json.dump(config, f, indent=2)
     log = [{"step": 0, **validation(model, tok, val_batches, tasks)}]
     print(log[-1])
+    if use_amp:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
     for step in range(1, cfg.steps + 1):
         for g in opt.param_groups:
@@ -202,6 +219,12 @@ def main():
                 json.dump(log, f, indent=1)
     if tasks:
         train_ds.close()
+        if use_amp:
+            torch.cuda.synchronize()
+        stats = dict(seconds=time.time() - t0,
+                     peak_allocated_bytes=torch.cuda.max_memory_allocated() if use_amp else None)
+        with open(os.path.splitext(args.out)[0] + "_runtime.json", "w") as f:
+            json.dump(stats, f, indent=2)
     print("saved", args.out)
 
 
